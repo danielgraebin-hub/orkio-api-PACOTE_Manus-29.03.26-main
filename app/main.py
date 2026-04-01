@@ -5360,7 +5360,9 @@ async def chat_stream(
 ):
     # PATCH0113: admission control (Summit)
     require_onboarding_complete(user)
+    stream_acquired = False
     await _stream_acquire(request)
+    stream_acquired = True
     """
     SSE streaming endpoint (POST).
 
@@ -5372,379 +5374,387 @@ async def chat_stream(
     import time
     from starlette.responses import StreamingResponse
 
-    # STAB: resolve_org — tenant do JWT
-    org = _resolve_org(user, x_org_slug)
-    uid = user.get("sub")
-
-    # Input normalization
-    message = (inp.message or "").strip()
-    if not message:
-        raise HTTPException(400, "message required")
-
-    tenant = (inp.tenant or org or "").strip() or org
-    if tenant != org:
-        # Guard: tenant from payload must not override JWT tenant
-        tenant = org
-
-    agent_id = inp.agent_id
-    top_k = int(inp.top_k or 6)
-    trace_id = getattr(inp, "trace_id", None) or new_id()
-    client_message_id = getattr(inp, "client_message_id", None)
-
-    # Thread creation / validation (commit here stays; any error must rollback + abort)
-    tid = (inp.thread_id or "").strip() or None
     try:
-        if not tid:
-            t = Thread(id=new_id(), org_slug=org, title="Chat")
-            db.add(t)
-            db.commit()
-            tid = t.id
-            try:
-                _ensure_thread_owner(db, org, tid, uid)
-            except Exception:
+        # STAB: resolve_org — tenant do JWT
+        org = _resolve_org(user, x_org_slug)
+        uid = user.get("sub")
+
+        # Input normalization
+        message = (inp.message or "").strip()
+        if not message:
+            raise HTTPException(400, "message required")
+
+        tenant = (inp.tenant or org or "").strip() or org
+        if tenant != org:
+            # Guard: tenant from payload must not override JWT tenant
+            tenant = org
+
+        agent_id = inp.agent_id
+        top_k = int(inp.top_k or 6)
+        trace_id = getattr(inp, "trace_id", None) or new_id()
+        client_message_id = getattr(inp, "client_message_id", None)
+
+        # Thread creation / validation (commit here stays; any error must rollback + abort)
+        tid = (inp.thread_id or "").strip() or None
+        try:
+            if not tid:
+                t = Thread(id=new_id(), org_slug=org, title="Chat")
+                db.add(t)
+                db.commit()
+                tid = t.id
                 try:
-                    db.rollback()
+                    _ensure_thread_owner(db, org, tid, uid)
                 except Exception:
-                    pass
-        else:
-            t = db.execute(
-                select(Thread).where(Thread.id == tid, Thread.org_slug == org)
-            ).scalar_one_or_none()
-            if not t:
-                raise HTTPException(404, "thread not found")
-
-        # ACL
-        if user.get("role") != "admin":
-            _require_thread_member(db, org, tid, uid)
-    except Exception:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        raise
-
-    blocked_reply = _block_if_sensitive(message)
-    active_founder_guidance = _get_founder_guidance(org, tid, message)
-
-    # Resolve target agents (align /api/chat/stream with /api/chat)
-    mention_tokens: List[str] = []
-    try:
-        mention_tokens = re.findall(r"@([A-Za-z0-9_\-]{2,64})", message or "")
-        seen_mentions: set = set()
-        mention_tokens = [m for m in mention_tokens if not (m.lower() in seen_mentions or seen_mentions.add(m.lower()))]
-    except Exception:
-        mention_tokens = []
-
-    has_team = any(m.strip().lower() in ("time", "team") for m in mention_tokens)
-
-    all_agents_rows = db.execute(select(Agent).where(Agent.org_slug == org)).scalars().all()
-    alias_to_agent: Dict[str, Any] = {}
-    for a in all_agents_rows:
-        if not a or not a.name:
-            continue
-        full = a.name.strip().lower()
-        alias_to_agent[full] = a
-        first = full.split()[0] if full.split() else full
-        if first:
-            alias_to_agent.setdefault(first, a)
-
-    target_agents_rows = _select_target_agents(db, org, inp, alias_to_agent, mention_tokens, has_team)
-
-    if not target_agents_rows:
-        raise HTTPException(400, "no agents configured")
-
-    # Materialize agent attributes before generator / commit boundaries to avoid
-    # DetachedInstanceError when the SSE stream accesses ORM instances after session expiry.
-    target_agents: List[Dict[str, Any]] = [
-        {
-            "id": ag.id,
-            "org_slug": ag.org_slug,
-            "name": ag.name,
-            "description": getattr(ag, "description", None),
-            "system_prompt": getattr(ag, "system_prompt", None),
-            "model": getattr(ag, "model", None),
-            "temperature": getattr(ag, "temperature", None),
-            "rag_enabled": getattr(ag, "rag_enabled", None),
-            "rag_top_k": getattr(ag, "rag_top_k", None),
-            "voice_id": getattr(ag, "voice_id", None),
-            "avatar_url": getattr(ag, "avatar_url", None),
-            "active": getattr(ag, "active", None),
-        }
-        for ag in target_agents_rows
-    ]
-
-    # Persist user message once (idempotent via client_message_id if provided)
-    try:
-        m_user, created = _get_or_create_user_message(
-            db,
-            org,
-            tid,
-            user,
-            message,
-            client_message_id,
-        )
-    except Exception:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        raise
-
-    # History for context
-    prev = list(
-        db.execute(
-            select(Message)
-            .where(
-                Message.org_slug == org,
-                Message.thread_id == tid,
-                Message.id != m_user.id,
-            )
-            .order_by(Message.created_at.asc())
-            .limit(64)
-        ).scalars().all()
-    )
-
-    def sse_event(ev: str, data: Dict[str, Any]) -> str:
-        return f"event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-    async def gen():
-        # First status quickly
-        try:
-            yield sse_event("status", {"phase": "running", "status": "Gerando resposta...", "thread_id": tid, "trace_id": trace_id})
-        except Exception:
-            return
-
-        # Keepalive ticker
-        KEEPALIVE_SECS = int(os.getenv("SSE_KEEPALIVE_SECONDS", "15") or 15)
-        LLM_WAIT_POLL = 1.0
-
-        try:
-            for ag in target_agents:
-                if await request.is_disconnected():
-                    return
-
-                ag_id = ag.get("id")
-                ag_name = ag.get("name") or "Agent"
-                ag_voice_id = ag.get("voice_id")
-                ag_avatar_url = ag.get("avatar_url")
-                ag_system_prompt = (ag.get("system_prompt") or "").strip()
-                ag_model = ag.get("model") or None
-                ag_temperature_raw = ag.get("temperature")
-                ag_rag_enabled = bool(ag.get("rag_enabled")) if ag.get("rag_enabled") is not None else True
-                ag_rag_top_k = int(ag.get("rag_top_k") or 0) or 6
-
-                # per-agent status
-                yield sse_event("status", {"phase": "agent", "agent_id": ag_id, "agent_name": ag_name, "agent": ag_name, "status": f"Executando @{ag_name}...", "trace_id": trace_id})
-
-                # Build context/prompt and run blocking LLM call in a background thread (major throughput win)
-                agent_file_ids: List[str] | None = None
-                if ag_id and ag_rag_enabled:
-                    try:
-                        linked_agent_ids = get_linked_agent_ids(db, org, ag_id)
-                        scope_agent_ids = [ag_id] + linked_agent_ids
-                        agent_file_ids = get_agent_file_ids(db, org, scope_agent_ids)
-                        if tid:
-                            thread_file_ids = [
-                                r[0]
-                                for r in db.execute(
-                                    select(File.id).where(
-                                        File.org_slug == org,
-                                        File.scope_thread_id == tid,
-                                        File.origin == "chat",
-                                    )
-                                ).all()
-                            ]
-                            if thread_file_ids:
-                                agent_file_ids = list(dict.fromkeys((agent_file_ids or []) + thread_file_ids))
-                    except Exception:
-                        agent_file_ids = agent_file_ids or []
-                effective_top_k = ag_rag_top_k or int(top_k or 6)
-                try:
-                    citations = keyword_retrieve(db, org, message, file_ids=agent_file_ids, top_k=effective_top_k)
-                    if (not citations) and agent_file_ids:
-                        q = (message or "").lower()
-                        if any(k in q for k in ["resumo", "resuma", "sumar", "summary", "sintet", "analis", "analise"]):
-                            citations = rag_fallback_recent_chunks(db, org=org, file_ids=agent_file_ids, top_k=effective_top_k)
-                except Exception:
-                    citations = []
-                system_prompt = ag_system_prompt
-                if active_founder_guidance:
-                    system_prompt = (system_prompt + "\n\nFounder guidance (temporary, internal):\n" + active_founder_guidance).strip()
-                user_msg = _build_agent_prompt(type("StreamAgentProxy", (), {"name": ag_name})(), message if blocked_reply is None else message, has_team, mention_tokens)
-                model_override = ag_model
-                temperature = float(ag_temperature_raw if ag_temperature_raw not in (None, "") else 0.2) or 0.2
-
-                # Patch D: convert ORM Message objects to dicts for _openai_answer
-                history_dicts = []
-                for pm in prev[-24:]:
-                    role = getattr(pm, "role", "") or ""
-                    content = getattr(pm, "content", "") or ""
-                    if role and content:
-                        history_dicts.append({"role": role, "content": content})
-
-                llm_task = asyncio.create_task(
-                    asyncio.to_thread(
-                        _openai_answer,
-                        user_msg if blocked_reply is None else blocked_reply,
-                        citations,
-                        history_dicts,
-                        system_prompt,
-                        model_override,
-                        temperature,
-                    )
-                )
-
-                last_keepalive = time.monotonic()
-                started_monotonic = time.monotonic()
-                # PATCH0112: compute once; 0 disables
-                try:
-                    max_stream_seconds = float(os.getenv("MAX_STREAM_SECONDS", "0") or "0")
-                except Exception:
-                    max_stream_seconds = 0.0
-                while not llm_task.done():
-                    if max_stream_seconds and (time.monotonic() - started_monotonic) > max_stream_seconds:
-                        # Emit timeout + done, cancel task and end generator without awaiting llm_task.
-                        try:
-                            yield sse_event("error", {"code": "TIMEOUT", "message": "Stream excedeu tempo máximo."})
-                            yield sse_event("done", {"done": True})
-                        except Exception:
-                            pass
-                        try:
-                            llm_task.cancel()
-                        except Exception:
-                            pass
-                        return
-                    if await request.is_disconnected():
-                        try:
-                            llm_task.cancel()
-                        except Exception:
-                            pass
-                        return
-                    now = time.monotonic()
-                    if now - last_keepalive >= KEEPALIVE_SECS:
-                        last_keepalive = now
-                        try:
-                            yield sse_event("keepalive", {"ts": int(time.time()), "trace_id": trace_id})
-                        except Exception:
-                            return
-                    await asyncio.sleep(LLM_WAIT_POLL)
-
-                ans_obj = {"text": blocked_reply, "usage": None, "model": "summit_guard"} if blocked_reply is not None else await llm_task
-                if await request.is_disconnected():
-                    return
-
-                if (not ans_obj) or (isinstance(ans_obj, dict) and ans_obj.get("code") and not (ans_obj.get("text") or "").strip()):
-                    # agent error: emit
-                    code = (ans_obj.get("code") if isinstance(ans_obj, dict) else None)
-                    msg = (ans_obj.get("error") if isinstance(ans_obj, dict) else None) or "LLM error"
-                    # If server is busy, tell frontend to retry and end stream early
-                    if code == "SERVER_BUSY":
-                        try:
-                            yield sse_event("error", {"code": "SERVER_BUSY", "message": msg or "SERVER_BUSY", "error": msg, "trace_id": trace_id})
-                            yield sse_event("done", {"done": True, "thread_id": tid, "trace_id": trace_id})
-                        except Exception:
-                            return
-                        return
-                    # otherwise, continue to next agent
-
-                    try:
-                        yield sse_event("error", {"agent_id": ag_id, "code": code or "LLM_ERROR", "message": msg, "error": msg, "trace_id": trace_id})
-                        yield sse_event("agent_done", {"done": True, "agent_id": ag_id, "trace_id": trace_id})
-                    except Exception:
-                        return
-                    continue
-
-                ans = (ans_obj.get("text") or "").strip()
-
-                # Persist assistant message (DB path can fail; must rollback)
-                try:
-                    m_ass = Message(
-                        id=new_id(),
-                        org_slug=org,
-                        thread_id=tid,
-                        role="assistant",
-                        content=ans,
-                        agent_id=ag_id,
-                        agent_name=ag_name,
-                        created_at=now_ts(),
-                    )
-                    db.add(m_ass)
-                    db.commit()
-                    try:
-                        _track_cost(
-                            db=db,
-                            org=org,
-                            uid=uid,
-                            tid=tid,
-                            message_id=m_ass.id,
-                            agent=type("StreamAgentProxy", (), {"id": ag_id, "name": ag_name})(),
-                            ans_obj=ans_obj,
-                            user_msg=user_msg if blocked_reply is None else blocked_reply,
-                            answer=ans,
-                            streaming=True,
-                            estimated=False,
-                        )
-                    except Exception:
-                        # tracking failure should not break stream, but must rollback to keep Session usable
-                        try:
-                            db.rollback()
-                        except Exception:
-                            pass
-                except Exception as db_err:
                     try:
                         db.rollback()
                     except Exception:
                         pass
-                    try:
-                        yield sse_event("error", {"agent_id": ag_id, "message": str(db_err), "error": str(db_err), "trace_id": trace_id})
-                        yield sse_event("agent_done", {"done": True, "agent_id": ag_id, "trace_id": trace_id})
-                    except Exception:
-                        return
-                    continue
+            else:
+                t = db.execute(
+                    select(Thread).where(Thread.id == tid, Thread.org_slug == org)
+                ).scalar_one_or_none()
+                if not t:
+                    raise HTTPException(404, "thread not found")
 
-                # Emit in chunks (but answer is ready)
-                step = 140
-                for i in range(0, len(ans), step):
-                    if await request.is_disconnected():
-                        return
-                    chunk = ans[i : i + step]
-                    try:
-                        yield sse_event(
-                            "chunk",
-                            {
-                                "agent_id": ag_id,
-                                "agent_name": ag_name,
-                                "content": chunk,
-                                "delta": chunk,
-                                "thread_id": tid,
-                                "trace_id": trace_id,
-                            },
-                        )
-                    except Exception:
-                        return
-
-                try:
-                    yield sse_event("agent_done", {"done": True, "agent_id": ag_id, "thread_id": tid, "trace_id": trace_id})
-                except Exception:
-                    return
-
-            # done global
-            try:
-                yield sse_event("done", {"done": True, "thread_id": tid, "trace_id": trace_id})
-            except Exception:
-                return
-
-        except Exception as fatal_err:
-            # Ensure DB session is not poisoned
+            # ACL
+            if user.get("role") != "admin":
+                _require_thread_member(db, org, tid, uid)
+        except Exception:
             try:
                 db.rollback()
             except Exception:
                 pass
+            raise
+
+        blocked_reply = _block_if_sensitive(message)
+        active_founder_guidance = _get_founder_guidance(org, tid, message)
+
+        # Resolve target agents (align /api/chat/stream with /api/chat)
+        mention_tokens: List[str] = []
+        try:
+            mention_tokens = re.findall(r"@([A-Za-z0-9_\-]{2,64})", message or "")
+            seen_mentions: set = set()
+            mention_tokens = [m for m in mention_tokens if not (m.lower() in seen_mentions or seen_mentions.add(m.lower()))]
+        except Exception:
+            mention_tokens = []
+
+        has_team = any(m.strip().lower() in ("time", "team") for m in mention_tokens)
+
+        all_agents_rows = db.execute(select(Agent).where(Agent.org_slug == org)).scalars().all()
+        alias_to_agent: Dict[str, Any] = {}
+        for a in all_agents_rows:
+            if not a or not a.name:
+                continue
+            full = a.name.strip().lower()
+            alias_to_agent[full] = a
+            first = full.split()[0] if full.split() else full
+            if first:
+                alias_to_agent.setdefault(first, a)
+
+        target_agents_rows = _select_target_agents(db, org, inp, alias_to_agent, mention_tokens, has_team)
+
+        if not target_agents_rows:
+            raise HTTPException(400, "no agents configured")
+
+        # Materialize agent attributes before generator / commit boundaries to avoid
+        # DetachedInstanceError when the SSE stream accesses ORM instances after session expiry.
+        target_agents: List[Dict[str, Any]] = [
+            {
+                "id": ag.id,
+                "org_slug": ag.org_slug,
+                "name": ag.name,
+                "description": getattr(ag, "description", None),
+                "system_prompt": getattr(ag, "system_prompt", None),
+                "model": getattr(ag, "model", None),
+                "temperature": getattr(ag, "temperature", None),
+                "rag_enabled": getattr(ag, "rag_enabled", None),
+                "rag_top_k": getattr(ag, "rag_top_k", None),
+                "voice_id": getattr(ag, "voice_id", None),
+                "avatar_url": getattr(ag, "avatar_url", None),
+                "active": getattr(ag, "active", None),
+            }
+            for ag in target_agents_rows
+        ]
+
+        # Persist user message once (idempotent via client_message_id if provided)
+        try:
+            m_user, created = _get_or_create_user_message(
+                db,
+                org,
+                tid,
+                user,
+                message,
+                client_message_id,
+            )
+        except Exception:
             try:
-                yield sse_event("error", {"message": str(fatal_err), "error": str(fatal_err), "trace_id": trace_id})
-                yield sse_event("done", {"done": True, "thread_id": tid, "trace_id": trace_id})
+                db.rollback()
+            except Exception:
+                pass
+            raise
+
+        # History for context
+        prev = list(
+            db.execute(
+                select(Message)
+                .where(
+                    Message.org_slug == org,
+                    Message.thread_id == tid,
+                    Message.id != m_user.id,
+                )
+                .order_by(Message.created_at.asc())
+                .limit(64)
+            ).scalars().all()
+        )
+
+        def sse_event(ev: str, data: Dict[str, Any]) -> str:
+            return f"event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+        async def gen():
+            # First status quickly
+            try:
+                yield sse_event("status", {"phase": "running", "status": "Gerando resposta...", "thread_id": tid, "trace_id": trace_id})
             except Exception:
                 return
+
+            # Keepalive ticker
+            KEEPALIVE_SECS = int(os.getenv("SSE_KEEPALIVE_SECONDS", "15") or 15)
+            LLM_WAIT_POLL = 1.0
+
+            try:
+                for ag in target_agents:
+                    if await request.is_disconnected():
+                        return
+
+                    ag_id = ag.get("id")
+                    ag_name = ag.get("name") or "Agent"
+                    ag_voice_id = ag.get("voice_id")
+                    ag_avatar_url = ag.get("avatar_url")
+                    ag_system_prompt = (ag.get("system_prompt") or "").strip()
+                    ag_model = ag.get("model") or None
+                    ag_temperature_raw = ag.get("temperature")
+                    ag_rag_enabled = bool(ag.get("rag_enabled")) if ag.get("rag_enabled") is not None else True
+                    ag_rag_top_k = int(ag.get("rag_top_k") or 0) or 6
+
+                    # per-agent status
+                    yield sse_event("status", {"phase": "agent", "agent_id": ag_id, "agent_name": ag_name, "agent": ag_name, "status": f"Executando @{ag_name}...", "trace_id": trace_id})
+
+                    # Build context/prompt and run blocking LLM call in a background thread (major throughput win)
+                    agent_file_ids: List[str] | None = None
+                    if ag_id and ag_rag_enabled:
+                        try:
+                            linked_agent_ids = get_linked_agent_ids(db, org, ag_id)
+                            scope_agent_ids = [ag_id] + linked_agent_ids
+                            agent_file_ids = get_agent_file_ids(db, org, scope_agent_ids)
+                            if tid:
+                                thread_file_ids = [
+                                    r[0]
+                                    for r in db.execute(
+                                        select(File.id).where(
+                                            File.org_slug == org,
+                                            File.scope_thread_id == tid,
+                                            File.origin == "chat",
+                                        )
+                                    ).all()
+                                ]
+                                if thread_file_ids:
+                                    agent_file_ids = list(dict.fromkeys((agent_file_ids or []) + thread_file_ids))
+                        except Exception:
+                            agent_file_ids = agent_file_ids or []
+                    effective_top_k = ag_rag_top_k or int(top_k or 6)
+                    try:
+                        citations = keyword_retrieve(db, org, message, file_ids=agent_file_ids, top_k=effective_top_k)
+                        if (not citations) and agent_file_ids:
+                            q = (message or "").lower()
+                            if any(k in q for k in ["resumo", "resuma", "sumar", "summary", "sintet", "analis", "analise"]):
+                                citations = rag_fallback_recent_chunks(db, org=org, file_ids=agent_file_ids, top_k=effective_top_k)
+                    except Exception:
+                        citations = []
+                    system_prompt = ag_system_prompt
+                    if active_founder_guidance:
+                        system_prompt = (system_prompt + "\n\nFounder guidance (temporary, internal):\n" + active_founder_guidance).strip()
+                    user_msg = _build_agent_prompt(type("StreamAgentProxy", (), {"name": ag_name})(), message if blocked_reply is None else message, has_team, mention_tokens)
+                    model_override = ag_model
+                    temperature = float(ag_temperature_raw if ag_temperature_raw not in (None, "") else 0.2) or 0.2
+
+                    # Patch D: convert ORM Message objects to dicts for _openai_answer
+                    history_dicts = []
+                    for pm in prev[-24:]:
+                        role = getattr(pm, "role", "") or ""
+                        content = getattr(pm, "content", "") or ""
+                        if role and content:
+                            history_dicts.append({"role": role, "content": content})
+
+                    llm_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            _openai_answer,
+                            user_msg if blocked_reply is None else blocked_reply,
+                            citations,
+                            history_dicts,
+                            system_prompt,
+                            model_override,
+                            temperature,
+                        )
+                    )
+
+                    last_keepalive = time.monotonic()
+                    started_monotonic = time.monotonic()
+                    # PATCH0112: compute once; 0 disables
+                    try:
+                        max_stream_seconds = float(os.getenv("MAX_STREAM_SECONDS", "0") or "0")
+                    except Exception:
+                        max_stream_seconds = 0.0
+                    while not llm_task.done():
+                        if max_stream_seconds and (time.monotonic() - started_monotonic) > max_stream_seconds:
+                            # Emit timeout + done, cancel task and end generator without awaiting llm_task.
+                            try:
+                                yield sse_event("error", {"code": "TIMEOUT", "message": "Stream excedeu tempo máximo."})
+                                yield sse_event("done", {"done": True})
+                            except Exception:
+                                pass
+                            try:
+                                llm_task.cancel()
+                            except Exception:
+                                pass
+                            return
+                        if await request.is_disconnected():
+                            try:
+                                llm_task.cancel()
+                            except Exception:
+                                pass
+                            return
+                        now = time.monotonic()
+                        if now - last_keepalive >= KEEPALIVE_SECS:
+                            last_keepalive = now
+                            try:
+                                yield sse_event("keepalive", {"ts": int(time.time()), "trace_id": trace_id})
+                            except Exception:
+                                return
+                        await asyncio.sleep(LLM_WAIT_POLL)
+
+                    ans_obj = {"text": blocked_reply, "usage": None, "model": "summit_guard"} if blocked_reply is not None else await llm_task
+                    if await request.is_disconnected():
+                        return
+
+                    if (not ans_obj) or (isinstance(ans_obj, dict) and ans_obj.get("code") and not (ans_obj.get("text") or "").strip()):
+                        # agent error: emit
+                        code = (ans_obj.get("code") if isinstance(ans_obj, dict) else None)
+                        msg = (ans_obj.get("error") if isinstance(ans_obj, dict) else None) or "LLM error"
+                        # If server is busy, tell frontend to retry and end stream early
+                        if code == "SERVER_BUSY":
+                            try:
+                                yield sse_event("error", {"code": "SERVER_BUSY", "message": msg or "SERVER_BUSY", "error": msg, "trace_id": trace_id})
+                                yield sse_event("done", {"done": True, "thread_id": tid, "trace_id": trace_id})
+                            except Exception:
+                                return
+                            return
+                        # otherwise, continue to next agent
+
+                        try:
+                            yield sse_event("error", {"agent_id": ag_id, "code": code or "LLM_ERROR", "message": msg, "error": msg, "trace_id": trace_id})
+                            yield sse_event("agent_done", {"done": True, "agent_id": ag_id, "trace_id": trace_id})
+                        except Exception:
+                            return
+                        continue
+
+                    ans = (ans_obj.get("text") or "").strip()
+
+                    # Persist assistant message (DB path can fail; must rollback)
+                    try:
+                        m_ass = Message(
+                            id=new_id(),
+                            org_slug=org,
+                            thread_id=tid,
+                            role="assistant",
+                            content=ans,
+                            agent_id=ag_id,
+                            agent_name=ag_name,
+                            created_at=now_ts(),
+                        )
+                        db.add(m_ass)
+                        db.commit()
+                        try:
+                            _track_cost(
+                                db=db,
+                                org=org,
+                                uid=uid,
+                                tid=tid,
+                                message_id=m_ass.id,
+                                agent=type("StreamAgentProxy", (), {"id": ag_id, "name": ag_name})(),
+                                ans_obj=ans_obj,
+                                user_msg=user_msg if blocked_reply is None else blocked_reply,
+                                answer=ans,
+                                streaming=True,
+                                estimated=False,
+                            )
+                        except Exception:
+                            # tracking failure should not break stream, but must rollback to keep Session usable
+                            try:
+                                db.rollback()
+                            except Exception:
+                                pass
+                    except Exception as db_err:
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                        try:
+                            yield sse_event("error", {"agent_id": ag_id, "message": str(db_err), "error": str(db_err), "trace_id": trace_id})
+                            yield sse_event("agent_done", {"done": True, "agent_id": ag_id, "trace_id": trace_id})
+                        except Exception:
+                            return
+                        continue
+
+                    # Emit in chunks (but answer is ready)
+                    step = 140
+                    for i in range(0, len(ans), step):
+                        if await request.is_disconnected():
+                            return
+                        chunk = ans[i : i + step]
+                        try:
+                            yield sse_event(
+                                "chunk",
+                                {
+                                    "agent_id": ag_id,
+                                    "agent_name": ag_name,
+                                    "content": chunk,
+                                    "delta": chunk,
+                                    "thread_id": tid,
+                                    "trace_id": trace_id,
+                                },
+                            )
+                        except Exception:
+                            return
+
+                    try:
+                        yield sse_event("agent_done", {"done": True, "agent_id": ag_id, "thread_id": tid, "trace_id": trace_id})
+                    except Exception:
+                        return
+
+                # done global
+                try:
+                    yield sse_event("done", {"done": True, "thread_id": tid, "trace_id": trace_id})
+                except Exception:
+                    return
+
+            except Exception as fatal_err:
+                # Ensure DB session is not poisoned
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                try:
+                    yield sse_event("error", {"message": str(fatal_err), "error": str(fatal_err), "trace_id": trace_id})
+                    yield sse_event("done", {"done": True, "thread_id": tid, "trace_id": trace_id})
+                except Exception:
+                    return
+    except Exception:
+        if stream_acquired:
+            try:
+                await _stream_release(request)
+            except Exception:
+                pass
+        raise
 
     return StreamingResponse(
         gen(),
@@ -5755,8 +5765,8 @@ async def chat_stream(
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
-            background=BackgroundTask(_bg_release_stream, request),
-)
+        background=BackgroundTask(_bg_release_stream, request),
+    )
 
 @app.post("/api/tts")
 async def tts_endpoint(
